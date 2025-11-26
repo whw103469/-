@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 智能垃圾分类识别系统</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #111;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        /* 视频容器 */
+        #container {
+            position: relative;
+            width: 640px;
+            height: 480px;
+            box-shadow: 0 0 50px rgba(0, 255, 136, 0.2);
+            border: 2px solid #333;
+            border-radius: 12px;
+            overflow: hidden;
+            background: #000;
+        }
+
+        /* 摄像头画面（隐藏原始video，只显示Canvas绘制结果） */
+        video {
+            display: none;
+        }
+
+        /* 绘制检测框的画布 */
+        canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        /* 底部字幕区域 */
+        #subtitle-panel {
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            width: 100%;
+            padding: 20px 0;
+            background: linear-gradient(to top, rgba(0,0,0,0.9), rgba(0,0,0,0));
+            text-align: center;
+            color: white;
+            z-index: 10;
+        }
+
+        #main-label {
+            font-size: 32px;
+            font-weight: bold;
+            text-shadow: 0 2px 4px rgba(0,0,0,0.8);
+            margin-bottom: 5px;
+        }
+
+        #sub-label {
+            font-size: 16px;
+            color: #ccc;
+        }
+
+        /* 分类颜色指示器 */
+        .recycle { color: #00aaff; } /* 可回收 - 蓝 */
+        .organic { color: #88aa00; } /* 湿垃圾 - 绿 */
+        .harmful { color: #ff3333; } /* 有害 - 红 */
+        .dry { color: #888888; }     /* 干垃圾 - 灰 */
+
+        /* 启动遮罩 */
+        #overlay {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.9);
+            z-index: 100;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            color: white;
+            transition: opacity 0.5s;
+        }
+
+        button {
+            padding: 15px 40px; font-size: 18px; cursor: pointer;
+            background: #00ff88; color: #000; border: none; border-radius: 30px;
+            font-weight: bold; margin-top: 20px;
+            box-shadow: 0 0 20px rgba(0, 255, 136, 0.5);
+        }
+        button:disabled { background: #555; color: #888; cursor: not-allowed; box-shadow: none;}
+
+        .loading-text { margin-top: 10px; color: #888; font-size: 14px; }
+    </style>
+    
+    <!-- 加载 TensorFlow.js 和 Coco-SSD 模型 -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1>🗑️ AI 垃圾分类识别</h1>
+        <p>请将垃圾置于摄像头前，系统将自动分类。</p>
+        <button id="start-btn" disabled>正在加载 AI 模型...</button>
+        <div id="status-msg" class="loading-text">需下载约 2MB 模型文件，请稍候</div>
+    </div>
+
+    <div id="container">
+        <video id="video" playsinline muted></video>
+        <canvas id="canvas"></canvas>
+        <div id="subtitle-panel">
+            <div id="main-label">等待检测...</div>
+            <div id="sub-label">请将物品展示在镜头前</div>
+        </div>
+    </div>
+
+    <script>
+        // --- 垃圾分类数据库 (基于 Coco-SSD 能够识别的英文标签进行映射) ---
+        // 注意：这是基于通用模型的模拟，真实工业场景需要专门训练的模型
+        const GARBAGE_DB = {
+            // 可回收物 (Recyclable) - 蓝色
+            'bottle': { type: '可回收物', cn: '塑料瓶/玻璃瓶', class: 'recycle' },
+            'wine glass': { type: '可回收物', cn: '酒杯', class: 'recycle' },
+            'cup': { type: '可回收物', cn: '杯子', class: 'recycle' },
+            'fork': { type: '可回收物', cn: '叉子', class: 'recycle' },
+            'knife': { type: '可回收物', cn: '刀具', class: 'recycle' },
+            'spoon': { type: '可回收物', cn: '勺子', class: 'recycle' },
+            'bowl': { type: '可回收物', cn: '碗', class: 'recycle' },
+            'can': { type: '可回收物', cn: '易拉罐', class: 'recycle' },
+            'book': { type: '可回收物', cn: '书籍/纸张', class: 'recycle' },
+            'laptop': { type: '可回收物', cn: '笔记本电脑', class: 'recycle' },
+            'mouse': { type: '可回收物', cn: '鼠标', class: 'recycle' },
+            'keyboard': { type: '可回收物', cn: '键盘', class: 'recycle' },
+            'cell phone': { type: '可回收物', cn: '手机', class: 'recycle' },
+            
+            // 厨余/湿垃圾 (Organic) - 绿色
+            'banana': { type: '湿垃圾 (厨余)', cn: '香蕉皮', class: 'organic' },
+            'apple': { type: '湿垃圾 (厨余)', cn: '苹果核', class: 'organic' },
+            'sandwich': { type: '湿垃圾 (厨余)', cn: '三明治残余', class: 'organic' },
+            'orange': { type: '湿垃圾 (厨余)', cn: '橘子皮', class: 'organic' },
+            'broccoli': { type: '湿垃圾 (厨余)', cn: '西兰花', class: 'organic' },
+            'carrot': { type: '湿垃圾 (厨余)', cn: '胡萝卜', class: 'organic' },
+            'hot dog': { type: '湿垃圾 (厨余)', cn: '热狗', class: 'organic' },
+            'pizza': { type: '湿垃圾 (厨余)', cn: '披萨', class: 'organic' },
+            'donut': { type: '湿垃圾 (厨余)', cn: '甜甜圈', class: 'organic' },
+            'cake': { type: '湿垃圾 (厨余)', cn: '蛋糕', class: 'organic' },
+            'potted plant': { type: '湿垃圾 (厨余)', cn: '盆栽植物', class: 'organic' },
+
+            // 干垃圾/其他垃圾 (Residual) - 灰色
+            'backpack': { type: '干垃圾 (其他)', cn: '背包', class: 'dry' },
+            'umbrella': { type: '干垃圾 (其他)', cn: '雨伞', class: 'dry' },
+            'handbag': { type: '干垃圾 (其他)', cn: '手提包', class: 'dry' },
+            'tie': { type: '干垃圾 (其他)', cn: '领带', class: 'dry' },
+            'suitcase': { type: '干垃圾 (其他)', cn: '行李箱', class: 'dry' },
+            'scissors': { type: '可回收物', cn: '剪刀 (金属)', class: 'recycle' }, // 特殊情况
+            'toothbrush': { type: '干垃圾 (其他)', cn: '牙刷', class: 'dry' },
+            
+            // 默认兜底
+            'default': { type: '未知分类', cn: '未在数据库中', class: 'dry' }
+        };
+
+        let model = null;
+        let isDetecting = false;
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('start-btn');
+        const statusMsg = document.getElementById('status-msg');
+        const mainLabel = document.getElementById('main-label');
+        const subLabel = document.getElementById('sub-label');
+
+        // 1. 加载模型
+        async function loadModel() {
+            try {
+                // 加载 Coco-SSD 模型
+                model = await cocoSsd.load();
+                statusMsg.innerText = "模型加载完毕，准备就绪！";
+                startBtn.disabled = false;
+                startBtn.innerText = "开启摄像头识别";
+                startBtn.style.background = "#00ff88";
+            } catch (err) {
+                console.error(err);
+                statusMsg.innerText = "模型加载失败，请检查网络 (CDN可能被墙)";
+                statusMsg.style.color = "red";
+            }
+        }
+
+        // 2. 启动摄像头
+        startBtn.addEventListener('click', async () => {
+            try {
+                startBtn.innerText = "正在请求权限...";
+                
+                // 请求摄像头流
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: 640, height: 480, facingMode: 'environment' }, // 优先使用后置
+                    audio: false
+                });
+                
+                video.srcObject = stream;
+                
+                // 等待视频加载元数据以便设置画布尺寸
+                video.onloadedmetadata = () => {
+                    video.play();
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    
+                    document.getElementById('overlay').style.opacity = 0;
+                    setTimeout(() => {
+                        document.getElementById('overlay').style.display = 'none';
+                        isDetecting = true;
+                        detectFrame(); // 开始检测循环
+                    }, 500);
+                };
+
+            } catch (err) {
+                alert("无法启动摄像头：" + err.message);
+                startBtn.innerText = "启动失败";
+            }
+        });
+
+        // 3. 实时检测循环
+        async function detectFrame() {
+            if (!isDetecting) return;
+
+            // 调用模型进行预测
+            const predictions = await model.detect(video);
+
+            // 清空画布
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            // 绘制视频帧 (如果需要镜像，可以在这里 scaleX)
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+            // 处理检测结果
+            if (predictions.length > 0) {
+                // 找出置信度最高的物体作为“主要物体”来显示字幕
+                let bestPrediction = predictions[0]; 
+                
+                // 遍历绘制所有框
+                predictions.forEach(prediction => {
+                    drawBox(prediction);
+                });
+
+                // 更新字幕
+                updateSubtitle(bestPrediction);
+            } else {
+                mainLabel.innerHTML = "扫描中...";
+                mainLabel.className = "";
+                subLabel.innerText = "请靠近摄像头";
+            }
+
+            requestAnimationFrame(detectFrame);
+        }
+
+        // 4. 绘制框和标签
+        function drawBox(prediction) {
+            const [x, y, width, height] = prediction.bbox;
+            const text = prediction.class;
+            
+            // 获取分类信息
+            const info = GARBAGE_DB[text] || GARBAGE_DB['default'];
+            let color = '#fff';
+            
+            if (info.class === 'recycle') color = '#00aaff';
+            if (info.class === 'organic') color = '#88aa00';
+            if (info.class === 'dry') color = '#888';
+
+            // 画框
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 4;
+            ctx.strokeRect(x, y, width, height);
+
+            // 画背景标签
+            ctx.fillStyle = color;
+            ctx.globalAlpha = 0.7;
+            ctx.fillRect(x, y, width, 20);
+            ctx.globalAlpha = 1.0;
+
+            // 画文字
+            ctx.fillStyle = '#fff';
+            ctx.font = '14px Arial';
+            ctx.fillText(`${info.cn} (${Math.round(prediction.score * 100)}%)`, x + 5, y + 15);
+        }
+
+        // 5. 更新字幕UI
+        function updateSubtitle(prediction) {
+            const text = prediction.class;
+            // 查找数据库
+            const info = GARBAGE_DB[text];
+
+            if (info) {
+                mainLabel.innerText = info.type;
+                mainLabel.className = info.class; // 设置颜色class
+                subLabel.innerText = `检测到: ${info.cn}`;
+            } else {
+                // 如果检测到模型认识但数据库没录入的物体
+                mainLabel.innerText = "其他物体";
+                mainLabel.className = "";
+                subLabel.innerText = `检测到: ${text} (未归类)`;
+            }
+        }
+
+        // 启动加载
+        loadModel();
+
+    </script>
+</body>
+</html>

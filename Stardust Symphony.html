@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Three.js 粒子系统 (修复版)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+        
+        #start-overlay {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0, 0, 0, 0.9);
+            z-index: 100;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            color: white;
+        }
+
+        /* 调试日志面板 */
+        #debug-log {
+            width: 80%;
+            height: 150px;
+            background: #222;
+            border: 1px solid #444;
+            margin-top: 20px;
+            padding: 10px;
+            overflow-y: auto;
+            font-family: monospace;
+            font-size: 12px;
+            color: #0f0;
+            text-align: left;
+        }
+
+        button {
+            padding: 15px 30px; font-size: 18px; cursor: pointer;
+            background: #0088ff; color: white; border: none; border-radius: 5px;
+            margin-bottom: 10px;
+        }
+
+        #video-input { 
+            position: absolute; bottom: 10px; left: 10px; width: 160px; z-index: 5; 
+            border: 2px solid rgba(255,255,255,0.5); border-radius: 8px;
+            transform: scaleX(-1); /* 镜像 */
+            display: none; /* 初始隐藏 */
+        }
+    </style>
+
+    <!-- 关键修改 1：使用普通 script 标签加载 MediaPipe，使其成为全局变量 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="start-overlay">
+        <h1>交互式粒子系统</h1>
+        <button id="start-btn">点击启动摄像头</button>
+        <div id="debug-log">等待用户操作...</div>
+    </div>
+
+    <video id="video-input" playsinline></video>
+    <div id="canvas-container"></div>
+
+    <!-- 引入 Three.js 和 GUI -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "lil-gui": "https://unpkg.com/lil-gui@0.19.1/dist/lil-gui.esm.min.js"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import GUI from 'lil-gui';
+
+        // 日志工具
+        const logDiv = document.getElementById('debug-log');
+        function log(msg, isError = false) {
+            const div = document.createElement('div');
+            div.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+            if (isError) div.style.color = '#ff4444';
+            logDiv.appendChild(div);
+            logDiv.scrollTop = logDiv.scrollHeight;
+            console.log(msg);
+        }
+
+        // 全局变量
+        let scene, camera, renderer, particles, geometry, material;
+        let targetPositions = []; 
+        const particleCount = 10000; 
+        const state = {
+            currentShape: 'heart',
+            color: '#ff0055',
+            particleSize: 0.15,
+            handInfluence: 0,
+            autoRotate: true
+        };
+
+        // 绑定按钮事件
+        document.getElementById('start-btn').addEventListener('click', async () => {
+            const btn = document.getElementById('start-btn');
+            btn.disabled = true;
+            btn.style.background = '#555';
+            
+            log("开始初始化...");
+
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                log("错误: 浏览器不支持 getUserMedia，或非安全环境(非HTTPS/localhost)", true);
+                return;
+            }
+
+            try {
+                // 关键修改 2：直接使用全局变量 window.Hands 和 window.Camera
+                if (typeof window.Hands === 'undefined' || typeof window.Camera === 'undefined') {
+                    throw new Error("MediaPipe 库尚未加载完成，请检查网络或刷新重试");
+                }
+
+                log("正在配置 MediaPipe Hands...");
+                const videoElement = document.getElementById('video-input');
+                
+                const hands = new window.Hands({locateFile: (file) => {
+                    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+                }});
+
+                hands.setOptions({
+                    maxNumHands: 1,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.5,
+                    minTrackingConfidence: 0.5
+                });
+
+                hands.onResults(onHandsResults);
+
+                log("准备启动摄像头 (请求权限)...");
+                const cameraUtils = new window.Camera(videoElement, {
+                    onFrame: async () => {
+                        await hands.send({image: videoElement});
+                    },
+                    width: 640,
+                    height: 480
+                });
+
+                await cameraUtils.start();
+                
+                log("摄像头启动成功！", false);
+                videoElement.style.display = 'block';
+                document.getElementById('start-overlay').style.display = 'none';
+
+            } catch (error) {
+                log(`初始化失败: ${error.message}`, true);
+                btn.disabled = false;
+                btn.style.background = '#ff0055';
+                btn.innerText = "重试";
+            }
+        });
+
+        // 手势回调
+        function onHandsResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                const thumb = landmarks[4];
+                const index = landmarks[8];
+                const distance = Math.sqrt(Math.pow(thumb.x - index.x, 2) + Math.pow(thumb.y - index.y, 2));
+                
+                // 距离映射：0.02(捏合) -> 0, 0.2(张开) -> 1
+                let influence = (distance - 0.02) / (0.18);
+                state.handInfluence += (Math.max(0, Math.min(1, influence)) - state.handInfluence) * 0.1;
+            } else {
+                state.handInfluence += (0 - state.handInfluence) * 0.05;
+            }
+        }
+
+        // Three.js 场景初始化
+        function initScene() {
+            log("正在加载 3D 场景...");
+            const container = document.getElementById('canvas-container');
+            
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.02);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 30;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.appendChild(renderer.domElement);
+
+            const controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.autoRotate = state.autoRotate;
+
+            geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(particleCount * 3);
+            for (let i = 0; i < particleCount * 3; i++) positions[i] = (Math.random() - 0.5) * 100;
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+            const textureLoader = new THREE.TextureLoader();
+            const sprite = textureLoader.load('https://threejs.org/examples/textures/sprites/disc.png');
+
+            material = new THREE.PointsMaterial({
+                color: state.color,
+                size: state.particleSize,
+                map: sprite,
+                sizeAttenuation: true,
+                transparent: true,
+                opacity: 0.8,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            calculateTargetPositions('heart');
+            setupGUI(controls);
+            
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+
+            animate();
+            log("3D 场景就绪。");
+        }
+
+        function calculateTargetPositions(shapeType) {
+            targetPositions = [];
+            const scale = 12;
+            for (let i = 0; i < particleCount; i++) {
+                let x, y, z;
+                switch (shapeType) {
+                    case 'heart':
+                        let phi = Math.acos( -1 + ( 2 * i ) / particleCount );
+                        let theta = Math.sqrt( particleCount * Math.PI ) * phi;
+                        x = 16 * Math.pow(Math.sin(theta), 3) * Math.sin(phi);
+                        y = (13 * Math.cos(theta) - 5 * Math.cos(2*theta) - 2 * Math.cos(3*theta) - Math.cos(4*theta)) * Math.sin(phi);
+                        z = 8 * Math.cos(phi);
+                        x *= 0.05 * scale; y *= 0.05 * scale; z *= 0.05 * scale;
+                        break;
+                    case 'saturn':
+                        if (Math.random() > 0.4) {
+                            const angle = Math.random() * Math.PI * 2;
+                            const rad = 10 + Math.random() * 6;
+                            x = Math.cos(angle) * rad; z = Math.sin(angle) * rad; y = (Math.random() - 0.5) * 0.5;
+                        } else {
+                            const u = Math.random(), v = Math.random();
+                            const theta_s = 2 * Math.PI * u, phi_s = Math.acos(2 * v - 1), r_s = 6;
+                            x = r_s * Math.sin(phi_s) * Math.cos(theta_s); y = r_s * Math.sin(phi_s) * Math.sin(theta_s); z = r_s * Math.cos(phi_s);
+                        }
+                        const tilt = 0.4; let tempY = y;
+                        y = y * Math.cos(tilt) - z * Math.sin(tilt); z = tempY * Math.sin(tilt) + z * Math.cos(tilt);
+                        break;
+                    case 'flower':
+                         const angle_f = i * 137.5 * (Math.PI / 180), r_f = 0.5 * Math.sqrt(i);
+                        x = r_f * Math.cos(angle_f) * 0.3; z = r_f * Math.sin(angle_f) * 0.3; y = -Math.sqrt(r_f) * 3 + 5;
+                        break;
+                    case 'buddha':
+                        const part = Math.random();
+                        if (part < 0.2) {
+                            const u = Math.random() * Math.PI * 2, v = Math.random() * Math.PI, rad = 2.5;
+                            x = rad * Math.sin(v) * Math.cos(u); y = rad * Math.sin(v) * Math.sin(u) + 6; z = rad * Math.cos(v);
+                        } else if (part < 0.6) {
+                            const u = Math.random() * Math.PI * 2, v = Math.random() * Math.PI;
+                            x = 4 * Math.sin(v) * Math.cos(u); y = 5 * Math.sin(v) * Math.sin(u); z = 3 * Math.cos(v);
+                        } else {
+                             const u = Math.random() * Math.PI * 2, v = Math.random() * Math.PI * 2, tube = 1.5, R = 5;
+                            x = (R + tube * Math.cos(v)) * Math.cos(u); y = tube * Math.sin(v) - 4; z = (R + tube * Math.cos(v)) * Math.sin(u);
+                        }
+                        break;
+                    case 'fireworks':
+                        const u_fw = Math.random(), v_fw = Math.random();
+                        const theta_fw = 2 * Math.PI * u_fw, phi_fw = Math.acos(2 * v_fw - 1), r_fw = 10 + Math.random() * 15;
+                        x = r_fw * Math.sin(phi_fw) * Math.cos(theta_fw); y = r_fw * Math.sin(phi_fw) * Math.sin(theta_fw); z = r_fw * Math.cos(phi_fw);
+                        break;
+                }
+                targetPositions.push(x, y, z);
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const positionsArray = geometry.attributes.position.array;
+            const lerpSpeed = 0.05;
+            const expansion = 1 + state.handInfluence * 1.5;
+            const noise = state.handInfluence * 0.5;
+
+            for (let i = 0; i < particleCount; i++) {
+                const ix = i * 3, iy = i * 3 + 1, iz = i * 3 + 2;
+                let tx = targetPositions[ix] * expansion;
+                let ty = targetPositions[iy] * expansion;
+                let tz = targetPositions[iz] * expansion;
+
+                if (noise > 0.01) {
+                    tx += (Math.random() - 0.5) * noise;
+                    ty += (Math.random() - 0.5) * noise;
+                    tz += (Math.random() - 0.5) * noise;
+                }
+
+                positionsArray[ix] += (tx - positionsArray[ix]) * lerpSpeed;
+                positionsArray[iy] += (ty - positionsArray[iy]) * lerpSpeed;
+                positionsArray[iz] += (tz - positionsArray[iz]) * lerpSpeed;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            controls.autoRotate = state.autoRotate;
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        // 修复 controls 作用域问题，将其设为全局或在 animate 中访问
+        let controls; 
+
+        function setupGUI(orbitControls) {
+            controls = orbitControls;
+            const gui = new GUI({ title: '控制面板' });
+            gui.add(state, 'currentShape', ['heart', 'saturn', 'flower', 'buddha', 'fireworks']).name('模型选择').onChange(calculateTargetPositions);
+            gui.addColor(state, 'color').name('粒子颜色').onChange(val => material.color.set(val));
+            gui.add(state, 'particleSize', 0.01, 1).name('粒子大小').onChange(val => material.size = val);
+            gui.add(state, 'autoRotate').name('自动旋转');
+            gui.add(state, 'handInfluence', 0, 1).name('模拟手势张合').listen();
+        }
+
+        initScene();
+
+    </script>
+</body>
+</html>
