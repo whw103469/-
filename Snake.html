@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Visual Hand Snake - 粒子贪吃蛇</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Segoe UI', sans-serif; user-select: none; }
+        
+        /* 游戏 UI 层 */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; z-index: 10;
+        }
+
+        #score-board {
+            position: absolute; top: 20px; left: 30px;
+            color: rgba(255, 255, 255, 0.8);
+            font-size: 24px; font-weight: 300; letter-spacing: 2px;
+        }
+        #score-val { font-weight: bold; color: #00ffcc; font-size: 32px; }
+
+        /* 摄像头小窗 */
+        #video-preview {
+            position: absolute; bottom: 20px; right: 20px;
+            width: 160px; height: 120px;
+            border-radius: 10px; border: 2px solid rgba(255,255,255,0.2);
+            transform: scaleX(-1); opacity: 0.6;
+            z-index: 5;
+        }
+
+        /* 启动/结束 遮罩 */
+        #overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0, 0, 0, 0.85);
+            backdrop-filter: blur(8px);
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            z-index: 20; color: white; pointer-events: auto;
+            transition: opacity 0.5s;
+        }
+
+        h1 { font-size: 48px; margin: 0 0 10px 0; background: linear-gradient(45deg, #00ffcc, #0088ff); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+        p { color: #aaa; margin-bottom: 40px; }
+        
+        button {
+            padding: 15px 50px; font-size: 20px; border-radius: 50px; border: none;
+            background: linear-gradient(90deg, #00ffcc, #0088ff);
+            color: #000; font-weight: bold; cursor: pointer;
+            box-shadow: 0 0 20px rgba(0, 255, 204, 0.4);
+            transition: transform 0.2s;
+        }
+        button:hover { transform: scale(1.05); }
+        button:disabled { background: #555; cursor: not-allowed; box-shadow: none; }
+
+    </style>
+    <!-- 加载 MediaPipe (全局模式) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <!-- UI -->
+    <div id="ui-layer">
+        <div id="score-board">SCORE: <span id="score-val">0</span></div>
+    </div>
+    
+    <div id="overlay">
+        <h1>✨ 光流贪吃蛇</h1>
+        <p>伸出食指控制蛇头，捕捉闪烁的能量粒子</p>
+        <button id="start-btn">加载中...</button>
+        <p style="font-size: 12px; margin-top: 20px; opacity: 0.5">请确保摄像头权限已开启</p>
+    </div>
+
+    <video id="video-preview" playsinline muted></video>
+    <div id="canvas-container"></div>
+
+    <!-- 引入 Three.js -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        // --- 游戏配置 ---
+        const GAME_CONFIG = {
+            snakeSpeed: 0.15,      // 蛇头跟随手指的平滑度 (0-1)
+            segmentDistance: 0.8,  // 蛇身节点间距
+            baseLength: 10,        // 初始长度
+            growAmount: 5,         // 吃到食物增加的长度
+            worldWidth: 60,        // 游戏世界宽度 (对应屏幕)
+            worldHeight: 35        // 游戏世界高度
+        };
+
+        // --- 全局变量 ---
+        let scene, camera, renderer, composer;
+        let snakeHeadMesh, snakeBodyGroup;
+        let foodGroup; // 粒子食物
+        let particles = []; // 所有的身体节点数据
+        
+        let fingerPos = new THREE.Vector3(0, 0, 0); // 映射后的手指3D坐标
+        let isGameRunning = false;
+        let score = 0;
+        let time = 0;
+
+        // 状态标记
+        let lastHandResultTime = 0;
+        let isHandDetected = false;
+
+        // --- 初始化 Three.js 场景 ---
+        function initScene() {
+            const container = document.getElementById('canvas-container');
+
+            scene = new THREE.Scene();
+            // 稍微带点雾，增加深邃感
+            scene.fog = new THREE.FogExp2(0x050505, 0.02);
+
+            // 正交相机比较适合 2D 玩法的游戏，或者透视相机 Z 轴拉远
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 50;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.appendChild(renderer.domElement);
+
+            // 后处理：辉光效果 (Bloom) - 关键在于让蛇和食物发光
+            const renderScene = new RenderPass(scene, camera);
+            const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = 0;
+            bloomPass.strength = 2.0; // 强度
+            bloomPass.radius = 0.5;
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            // 创建蛇头
+            const headGeo = new THREE.SphereGeometry(0.8, 16, 16);
+            const headMat = new THREE.MeshBasicMaterial({ color: 0xffffff }); // 白色高亮
+            snakeHeadMesh = new THREE.Mesh(headGeo, headMat);
+            scene.add(snakeHeadMesh);
+
+            // 创建蛇身容器
+            snakeBodyGroup = new THREE.Group();
+            scene.add(snakeBodyGroup);
+
+            // 初始化食物
+            createFood();
+
+            // 监听窗口
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        // --- 游戏逻辑类 ---
+
+        // 1. 食物：粒子群
+        function createFood() {
+            if(foodGroup) scene.remove(foodGroup);
+            
+            foodGroup = new THREE.Group();
+            
+            // 随机位置
+            const x = (Math.random() - 0.5) * GAME_CONFIG.worldWidth;
+            const y = (Math.random() - 0.5) * GAME_CONFIG.worldHeight;
+            foodGroup.position.set(x, y, 0);
+
+            // 粒子材质
+            const color = new THREE.Color().setHSL(Math.random(), 1.0, 0.6); // 随机霓虹色
+            const particleGeo = new THREE.BufferGeometry();
+            const particleCount = 15;
+            const positions = [];
+            for(let i=0; i<particleCount; i++) {
+                positions.push((Math.random()-0.5)*3, (Math.random()-0.5)*3, (Math.random()-0.5)*3);
+            }
+            particleGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+            
+            const particleMat = new THREE.PointsMaterial({
+                color: color,
+                size: 0.8,
+                transparent: true,
+                opacity: 0.9,
+                blending: THREE.AdditiveBlending
+            });
+
+            const points = new THREE.Points(particleGeo, particleMat);
+            foodGroup.add(points);
+            
+            // 核心光球
+            const core = new THREE.Mesh(
+                new THREE.SphereGeometry(0.5, 8, 8),
+                new THREE.MeshBasicMaterial({ color: 0xffffff })
+            );
+            foodGroup.add(core);
+
+            scene.add(foodGroup);
+        }
+
+        // 2. 蛇身更新
+        function updateSnake() {
+            // A. 蛇头移动：平滑插值跟随手指
+            if (isHandDetected) {
+                snakeHeadMesh.position.lerp(fingerPos, GAME_CONFIG.snakeSpeed);
+            }
+
+            // B. 记录历史轨迹 (作为身体)
+            // 只有当蛇头移动了一定距离才产生新节点，避免静止时重叠
+            const headPos = snakeHeadMesh.position.clone();
+            
+            // 如果数组为空，或者头与第一个节点的距离大于设定值
+            if (particles.length === 0 || headPos.distanceTo(particles[0].pos) > 0.5) {
+                particles.unshift({ pos: headPos, life: 100 }); // 头部插入
+            }
+
+            // C. 维持长度
+            const targetLength = GAME_CONFIG.baseLength + score * GAME_CONFIG.growAmount;
+            // 我们只保留 targetLength 个节点用于渲染
+            // 注意：这里不是直接截断，而是让尾部慢慢跟随
+            
+            if (particles.length > targetLength) {
+                particles.splice(targetLength);
+            }
+
+            // D. 渲染身体 (重建 Geometry 比较耗费，这里优化为更新现有 Mesh)
+            // 简单起见，我们每次重新生成一条线或一组球。
+            // 为了视觉效果“光流”，我们使用一组渐变的小球。
+            
+            // 清理旧身体
+            while(snakeBodyGroup.children.length > 0){ 
+                snakeBodyGroup.remove(snakeBodyGroup.children[0]); 
+            }
+            
+            // 生成新身体
+            // 性能优化：每隔 2 个点生成一个 mesh，减少 draw call
+            for (let i = 1; i < particles.length; i += 2) {
+                const p = particles[i];
+                // 越往后越小，越透明
+                const scale = 1 - (i / particles.length); 
+                if (scale < 0.1) continue;
+
+                const sphere = new THREE.Mesh(
+                    new THREE.SphereGeometry(0.4 * scale, 8, 8),
+                    new THREE.MeshBasicMaterial({ 
+                        color: 0x00ffcc,
+                        transparent: true,
+                        opacity: 0.6 * scale
+                    })
+                );
+                sphere.position.copy(p.pos);
+                snakeBodyGroup.add(sphere);
+            }
+        }
+
+        // 3. 碰撞检测
+        function checkCollision() {
+            const headPos = snakeHeadMesh.position;
+            
+            // 1. 吃食物
+            if (foodGroup) {
+                const dist = headPos.distanceTo(foodGroup.position);
+                if (dist < 3.0) { // 捕捉范围
+                    // 吃到食物
+                    score++;
+                    document.getElementById('score-val').innerText = score;
+                    // 粒子爆炸效果 (简单模拟：直接换位置)
+                    createFood(); 
+                    
+                    // 蛇头闪烁一下
+                    snakeHeadMesh.scale.set(1.5, 1.5, 1.5);
+                }
+            }
+            
+            // 2. 撞自己 (简化版：只检测很远的身体段)
+            // 刚开始几秒有保护期，防止初始化时误触
+            if (score > 2 && particles.length > 20) {
+                for (let i = 20; i < particles.length; i+=3) {
+                    if (headPos.distanceTo(particles[i].pos) < 1.0) {
+                        gameOver();
+                        break;
+                    }
+                }
+            }
+            
+            // 恢复蛇头大小
+            snakeHeadMesh.scale.lerp(new THREE.Vector3(1,1,1), 0.1);
+        }
+
+        function gameOver() {
+            isGameRunning = false;
+            document.querySelector('#overlay h1').innerText = "游戏结束";
+            document.querySelector('#overlay p').innerText = `最终得分: ${score}`;
+            document.getElementById('start-btn').innerText = "重新开始";
+            document.getElementById('overlay').style.display = 'flex';
+            setTimeout(() => { document.getElementById('overlay').style.opacity = 1; }, 10);
+        }
+
+        function resetGame() {
+            score = 0;
+            document.getElementById('score-val').innerText = 0;
+            particles = [];
+            snakeHeadMesh.position.set(0,0,0);
+            createFood();
+            isGameRunning = true;
+            
+            const overlay = document.getElementById('overlay');
+            overlay.style.opacity = 0;
+            setTimeout(() => { overlay.style.display = 'none'; }, 500);
+        }
+
+        // --- 渲染循环 ---
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            time += 0.05;
+
+            if (isGameRunning) {
+                updateSnake();
+                checkCollision();
+            }
+
+            // 食物动画 (呼吸效果)
+            if (foodGroup) {
+                const scale = 1 + Math.sin(time * 3) * 0.3;
+                foodGroup.scale.set(scale, scale, scale);
+                foodGroup.rotation.z += 0.02;
+                foodGroup.rotation.y += 0.02;
+            }
+            
+            // 自动重置手指状态 (如果手移出太久)
+            if (Date.now() - lastHandResultTime > 500) {
+                isHandDetected = false;
+            }
+
+            composer.render();
+        }
+
+        // --- MediaPipe 手势识别 ---
+        async function initHandTracking() {
+            const videoElement = document.getElementById('video-preview');
+            const startBtn = document.getElementById('start-btn');
+            
+            startBtn.innerText = "初始化 AI...";
+
+            // 1. 初始化 Hands
+            const hands = new window.Hands({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }});
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults((results) => {
+                lastHandResultTime = Date.now();
+                if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                    isHandDetected = true;
+                    const landmarks = results.multiHandLandmarks[0];
+                    const indexTip = landmarks[8]; // 食指指尖
+
+                    // 坐标映射: 
+                    // MediaPipe x: 0(左) -> 1(右), y: 0(上) -> 1(下)
+                    // Three.js (0,0) 在中心
+                    // 另外由于是自拍模式，x 应该是镜像的，所以 1-x
+                    
+                    const x = (1 - indexTip.x - 0.5) * GAME_CONFIG.worldWidth; 
+                    const y = -(indexTip.y - 0.5) * GAME_CONFIG.worldHeight; // y轴反转
+
+                    fingerPos.set(x, y, 0);
+                }
+            });
+
+            // 2. 初始化 Camera
+            const cameraUtils = new window.Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 640,
+                height: 480
+            });
+
+            startBtn.innerText = "开始游戏";
+            startBtn.disabled = false;
+            
+            startBtn.onclick = async () => {
+                startBtn.innerText = "启动中...";
+                try {
+                    await cameraUtils.start();
+                    resetGame();
+                } catch (e) {
+                    alert("摄像头启动失败: " + e.message);
+                }
+            };
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- 启动流程 ---
+        initScene();
+        initHandTracking(); // 加载库并准备
+        animate();
+
+    </script>
+</body>
+</html>
