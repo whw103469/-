@@ -35,39 +35,3 @@
 | <!-- 请在此处替换您的粒子系统 GIF 链接 --> <img src="https://via.placeholder.com/400x250/000000/FFFFFF?text=Insert+Particles+GIF+Here" width="100%"> | <!-- 请在此处替换您的垃圾分类 GIF 链接 --> <img src="https://via.placeholder.com/400x250/111111/FFFFFF?text=Insert+Garbage+AI+GIF+Here" width="100%"> |
 | [查看源码](./particle_system.html) | [查看源码](./garbage_classifier.html) |
 
----
-
-## 🛠️ Tech Stack
-
-本项目使用了以下前沿技术：
-
-*   **渲染引擎**: [Three.js](https://threejs.org/) - 处理高性能 3D 粒子系统。
-*   **计算机视觉**: [MediaPipe Hands](https://google.github.io/mediapipe/) - 实现亚毫米级手部追踪。
-*   **深度学习**: [TensorFlow.js](https://www.tensorflow.org/js) & [Coco-SSD](https://github.com/tensorflow/tfjs-models/tree/master/coco-ssd) - 浏览器端的物体检测模型。
-*   **UI 交互**: [Lil-GUI](https://lil-gui.georgealways.com/) - 轻量级参数调试面板。
-
----
-
-## ⚡ Quick Start
-
-由于浏览器安全策略限制（Camera 权限），本项目必须在 **HTTPS** 或 **Localhost** 环境下运行。
-
-### 方法 A: 使用 VS Code (推荐)
-
-1.  克隆本仓库：
-    ```bash
-    git clone https://github.com/your-username/your-repo-name.git
-    ```
-2.  在 VS Code 中安装插件 **"Live Server"**。
-3.  右键点击 `index.html` (或对应的项目文件)，选择 **"Open with Live Server"**。
-
-### 方法 B: 使用 Python
-
-如果您已安装 Python，可以在项目根目录下快速启动本地服务器：
-
-```bash
-# 进入项目目录
-cd your-repo-name
-
-# 启动服务器 (默认端口 8000)
-python -m http.server
